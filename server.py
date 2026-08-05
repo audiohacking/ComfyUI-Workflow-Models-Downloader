@@ -2973,8 +2973,6 @@ async def delete_history_item_endpoint(request):
 def _download_model_thread(download_id, hf_repo, hf_path, filename, target_dir):
     """Background thread to download a model"""
     try:
-        from huggingface_hub import hf_hub_download
-
         # Normalize path separators for the OS
         target_dir_normalized = target_dir.replace('/', os.sep).replace('\\', os.sep)
         target_path = os.path.join(folder_paths.models_dir, target_dir_normalized)
@@ -3006,15 +3004,6 @@ def _download_model_thread(download_id, hf_repo, hf_path, filename, target_dir):
         except Exception:
             total_size = 0
 
-        # Download with progress callback
-        def progress_callback(downloaded, total):
-            with download_lock:
-                download_progress[download_id]['downloaded'] = downloaded
-                download_progress[download_id]['total_size'] = total
-                if total > 0:
-                    download_progress[download_id]['progress'] = int((downloaded / total) * 100)
-
-        # Use requests for download with progress
         url = f"https://huggingface.co/{hf_repo}/resolve/main/{hf_path}"
         # Normalize filename path separators and create subdirectories if needed
         filename_normalized = filename.replace('/', os.sep).replace('\\', os.sep)
@@ -3024,38 +3013,18 @@ def _download_model_thread(download_id, hf_repo, hf_path, filename, target_dir):
         if dest_dir and not os.path.exists(dest_dir):
             os.makedirs(dest_dir, exist_ok=True)
 
-        response = requests.get(url, stream=True, timeout=30, headers=headers)
-        response.raise_for_status()
-
-        total_size = int(response.headers.get('content-length', 0))
-        downloaded = 0
-        cancelled = False
-
-        with open(dest_file, 'wb') as f:
-            for chunk in response.iter_content(chunk_size=1024*1024):  # 1MB chunks for faster downloads
-                # Check for cancellation
-                if download_id in cancelled_downloads:
-                    logging.info(f"[Workflow-Models-Downloader] Download cancelled: {filename}")
-                    cancelled = True
-                    break
-
-                if chunk:
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    progress_callback(downloaded, total_size)
-
-        # Handle cancellation after file is properly closed
-        if cancelled:
-            try:
-                os.remove(dest_file)
-            except OSError:
-                pass
+        success, error = _download_resumable(url, dest_file, download_id, headers)
+        if error == "Cancelled":
+            for path in (dest_file, dest_file + '.partial'):
+                try:
+                    if os.path.exists(path):
+                        os.remove(path)
+                except OSError:
+                    pass
             cancelled_downloads.discard(download_id)
             return
-
-        with download_lock:
-            download_progress[download_id]['status'] = 'completed'
-            download_progress[download_id]['progress'] = 100
+        if not success:
+            raise Exception(error)
 
         # Save to model_metadata.json (single source of truth)
         hf_url = f"https://huggingface.co/{hf_repo}/resolve/main/{hf_path}"
@@ -3172,45 +3141,18 @@ def _download_from_url_thread(download_id, url, filename, target_dir):
             if hf_token:
                 headers['Authorization'] = f'Bearer {hf_token}'
 
-        # Download with progress
-        response = requests.get(url, stream=True, timeout=30, allow_redirects=True, headers=headers)
-        response.raise_for_status()
-
-        total_size = int(response.headers.get('content-length', 0))
-        downloaded = 0
-        cancelled = False
-
-        with download_lock:
-            download_progress[download_id]['total_size'] = total_size
-
-        with open(dest_file, 'wb') as f:
-            for chunk in response.iter_content(chunk_size=1024*1024):  # 1MB chunks for faster downloads
-                # Check for cancellation
-                if download_id in cancelled_downloads:
-                    logging.info(f"[Workflow-Models-Downloader] Download cancelled: {filename}")
-                    cancelled = True
-                    break
-
-                if chunk:
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    with download_lock:
-                        download_progress[download_id]['downloaded'] = downloaded
-                        if total_size > 0:
-                            download_progress[download_id]['progress'] = int((downloaded / total_size) * 100)
-
-        # Handle cancellation after file is properly closed
-        if cancelled:
-            try:
-                os.remove(dest_file)
-            except OSError:
-                pass
+        success, error = _download_resumable(url, dest_file, download_id, headers)
+        if error == "Cancelled":
+            for path in (dest_file, dest_file + '.partial'):
+                try:
+                    if os.path.exists(path):
+                        os.remove(path)
+                except OSError:
+                    pass
             cancelled_downloads.discard(download_id)
             return
-
-        with download_lock:
-            download_progress[download_id]['status'] = 'completed'
-            download_progress[download_id]['progress'] = 100
+        if not success:
+            raise Exception(error)
 
         # Save to model_metadata.json (single source of truth)
         clean_url = url.split('?')[0] if 'civitai.com' in url else url
@@ -4795,27 +4737,36 @@ def check_aria2_available():
 
 def _download_with_aria2(url, dest_path, download_id, headers=None):
     """Download using aria2c with resume support"""
-    global active_download_count
-
     try:
         aria2_path = shutil.which('aria2c')
         if not aria2_path:
             return False, "aria2c not found"
 
+        # Native resume uses .partial; aria2 continues the final filename
+        partial_path = dest_path + '.partial'
+        if os.path.exists(partial_path) and not os.path.exists(dest_path):
+            try:
+                os.rename(partial_path, dest_path)
+            except OSError:
+                pass
+
         dest_dir = os.path.dirname(dest_path)
         dest_file = os.path.basename(dest_path)
+        if dest_dir:
+            os.makedirs(dest_dir, exist_ok=True)
 
         cmd = [
             aria2_path,
             '--dir=' + dest_dir,
             '--out=' + dest_file,
-            '--continue=true',           # Resume support
+            '--continue=true',
             '--max-connection-per-server=4',
             '--split=4',
             '--min-split-size=1M',
             '--file-allocation=none',
             '--console-log-level=error',
             '--summary-interval=1',
+            '--max-tries=1',
             url
         ]
 
@@ -4827,7 +4778,6 @@ def _download_with_aria2(url, dest_path, download_id, headers=None):
             download_progress[download_id]['status'] = 'downloading'
             download_progress[download_id]['method'] = 'aria2'
 
-        # Run aria2c process
         process = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -4835,9 +4785,7 @@ def _download_with_aria2(url, dest_path, download_id, headers=None):
             universal_newlines=True
         )
 
-        # Monitor process
         while True:
-            # Check for cancellation
             if download_id in cancelled_downloads:
                 process.terminate()
                 try:
@@ -4846,16 +4794,12 @@ def _download_with_aria2(url, dest_path, download_id, headers=None):
                     process.kill()
                 return False, "Cancelled"
 
-            # Check if process completed
             poll = process.poll()
             if poll is not None:
                 break
 
-            # Try to read progress (aria2c outputs progress to stderr)
             try:
                 time.sleep(0.5)
-
-                # Check file size for progress
                 if os.path.exists(dest_path):
                     current_size = os.path.getsize(dest_path)
                     with download_lock:
@@ -4866,7 +4810,6 @@ def _download_with_aria2(url, dest_path, download_id, headers=None):
             except Exception:
                 pass
 
-        # Check result
         if process.returncode == 0:
             with download_lock:
                 download_progress[download_id]['status'] = 'completed'
@@ -4878,54 +4821,85 @@ def _download_with_aria2(url, dest_path, download_id, headers=None):
 
     except Exception as e:
         return False, str(e)
-    finally:
-        with download_queue_lock:
-            active_download_count = max(0, active_download_count - 1)
 
 
 def _download_native_with_resume(url, dest_path, download_id, headers=None):
     """Download using requests with resume support (.partial file tracking)"""
-    global active_download_count
-
     partial_path = dest_path + '.partial'
     resume_byte = 0
 
-    # Check for existing partial download
+    # Adopt incomplete leftovers from older non-resume downloads; replace complete files on re-download
+    if not os.path.exists(partial_path) and os.path.exists(dest_path):
+        existing = os.path.getsize(dest_path)
+        expected = 0
+        try:
+            head = requests.head(url, allow_redirects=True, timeout=10, headers=headers or {})
+            expected = int(head.headers.get('content-length', 0) or 0)
+        except Exception:
+            pass
+        try:
+            if expected > 0 and existing >= expected:
+                os.remove(dest_path)
+            else:
+                os.rename(dest_path, partial_path)
+        except OSError:
+            pass
+
     if os.path.exists(partial_path):
         resume_byte = os.path.getsize(partial_path)
-        logging.info(f"[WMD] Resuming download from byte {resume_byte}")
+        if resume_byte > 0:
+            logging.info(f"[WMD] Resuming download from byte {resume_byte}")
 
     req_headers = headers.copy() if headers else {}
     if resume_byte > 0:
         req_headers['Range'] = f'bytes={resume_byte}-'
 
     try:
-        response = requests.get(url, stream=True, timeout=30, allow_redirects=True, headers=req_headers)
+        response = requests.get(
+            url, stream=True, timeout=(30, 120), allow_redirects=True, headers=req_headers
+        )
 
-        # Check if server supports resume
+        if resume_byte > 0 and response.status_code == 416:
+            # Already fully downloaded
+            if os.path.exists(dest_path):
+                os.remove(dest_path)
+            os.rename(partial_path, dest_path)
+            with download_lock:
+                download_progress[download_id]['status'] = 'completed'
+                download_progress[download_id]['progress'] = 100
+            return True, None
+
         if resume_byte > 0 and response.status_code != 206:
-            # Server doesn't support resume, start from beginning
             resume_byte = 0
-            response = requests.get(url, stream=True, timeout=30, allow_redirects=True, headers=headers or {})
+            response.close()
+            response = requests.get(
+                url, stream=True, timeout=(30, 120), allow_redirects=True, headers=headers or {}
+            )
 
         response.raise_for_status()
 
-        total_size = int(response.headers.get('content-length', 0))
+        total_size = int(response.headers.get('content-length', 0) or 0)
         if resume_byte > 0:
-            total_size += resume_byte  # Add already downloaded bytes
+            content_range = response.headers.get('content-range', '')
+            range_match = re.search(r'/(\d+)$', content_range)
+            if range_match:
+                total_size = int(range_match.group(1))
+            else:
+                total_size += resume_byte
 
         with download_lock:
             download_progress[download_id]['total_size'] = total_size
             download_progress[download_id]['status'] = 'downloading'
             download_progress[download_id]['method'] = 'native_resume'
 
-        # Open file in append mode if resuming
         mode = 'ab' if resume_byte > 0 else 'wb'
         downloaded = resume_byte
+        dest_dir = os.path.dirname(dest_path)
+        if dest_dir:
+            os.makedirs(dest_dir, exist_ok=True)
 
         with open(partial_path, mode) as f:
-            for chunk in response.iter_content(chunk_size=1024*1024):  # 1MB chunks for faster downloads
-                # Check for cancellation
+            for chunk in response.iter_content(chunk_size=1024 * 1024):
                 if download_id in cancelled_downloads:
                     return False, "Cancelled"
 
@@ -4937,7 +4911,6 @@ def _download_native_with_resume(url, dest_path, download_id, headers=None):
                         if total_size > 0:
                             download_progress[download_id]['progress'] = int((downloaded / total_size) * 100)
 
-        # Rename partial to final
         if os.path.exists(dest_path):
             os.remove(dest_path)
         os.rename(partial_path, dest_path)
@@ -4949,11 +4922,48 @@ def _download_native_with_resume(url, dest_path, download_id, headers=None):
         return True, None
 
     except Exception as e:
-        # Keep partial file for resume
         return False, str(e)
-    finally:
-        with download_queue_lock:
-            active_download_count = max(0, active_download_count - 1)
+
+
+def _download_resumable(url, dest_path, download_id, headers=None, max_retries=25):
+    """Download via aria2 or native resume, retrying transient connection failures."""
+    use_aria2 = check_aria2_available()
+    last_error = None
+
+    for attempt in range(1, max_retries + 1):
+        if download_id in cancelled_downloads:
+            return False, "Cancelled"
+
+        if attempt > 1:
+            delay = min(2 * (2 ** (attempt - 2)), 60)
+            logging.warning(f"[WMD] Resume retry {attempt}/{max_retries} in {delay}s: {last_error}")
+            with download_lock:
+                if download_id in download_progress:
+                    download_progress[download_id]['status'] = 'downloading'
+            slept = 0.0
+            while slept < delay:
+                if download_id in cancelled_downloads:
+                    return False, "Cancelled"
+                step = min(0.5, delay - slept)
+                time.sleep(step)
+                slept += step
+
+        if use_aria2:
+            success, error = _download_with_aria2(url, dest_path, download_id, headers)
+        else:
+            success, error = _download_native_with_resume(url, dest_path, download_id, headers)
+
+        if success:
+            return True, None
+
+        last_error = error
+        if error == "Cancelled":
+            return False, error
+        err = str(error).lower()
+        if re.search(r'\b(401|403|404)\b', err) or 'unauthorized' in err or 'forbidden' in err:
+            return False, error
+
+    return False, last_error or "Max resume retries exceeded"
 
 
 # ============================================================================
@@ -5028,13 +5038,7 @@ def _process_queued_download(download_info):
                 'queued': False
             }
 
-        # Try aria2 first if available
-        aria2_available = check_aria2_available()
-
-        if aria2_available:
-            success, error = _download_with_aria2(url, dest_path, download_id, headers)
-        else:
-            success, error = _download_native_with_resume(url, dest_path, download_id, headers)
+        success, error = _download_resumable(url, dest_path, download_id, headers)
 
         if not success and error != "Cancelled":
             with download_lock:
