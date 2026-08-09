@@ -72,7 +72,7 @@ def get_installed_version():
         logging.debug(f"[WMD] Looking for pyproject.toml at: {PYPROJECT_FILE}")
         if not os.path.exists(PYPROJECT_FILE):
             logging.warning(f"[WMD] pyproject.toml not found at: {PYPROJECT_FILE}")
-            return "1.8.2"  # Fallback to current version
+            return "1.8.3"  # Fallback to current version
 
         with open(PYPROJECT_FILE, 'r', encoding='utf-8') as f:
             content = f.read()
@@ -86,7 +86,7 @@ def get_installed_version():
                 logging.warning(f"[WMD] Could not find version in pyproject.toml")
     except Exception as e:
         logging.error(f"[WMD] Could not read version from pyproject.toml: {e}")
-    return "1.8.2"  # Fallback to current version
+    return "1.8.3"  # Fallback to current version
 
 def get_latest_version():
     """Get latest version from GitHub releases API"""
@@ -1232,7 +1232,12 @@ def _normalize_model_relpath(path):
     """Normalize model relative paths for comparison (ComfyUI lists use forward slashes)."""
     if not path:
         return path
-    return str(path).replace('\\', '/')
+    # Workflows may embed Windows separators or doubled escapes
+    p = str(path).replace('\r', '').replace('\n', '')
+    p = p.replace('\\\\', '/').replace('\\', '/')
+    while '//' in p:
+        p = p.replace('//', '/')
+    return p.strip()
 
 
 def find_model_alternatives(filename, target_dir):

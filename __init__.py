@@ -75,6 +75,19 @@ extension_path = os.path.dirname(__file__)
 if extension_path not in sys.path:
     sys.path.insert(0, extension_path)
 
+# ComfyUI loads EVERY .js file under WEB_DIRECTORY. Remove stale renamed
+# entrypoints so an old workflow-models-downloader*.js cannot keep running.
+_js_dir = Path(extension_path) / "js"
+if _js_dir.is_dir():
+    _keep = "workflow-models-downloader.js"
+    for _p in _js_dir.glob("workflow-models-downloader*.js"):
+        if _p.name != _keep:
+            try:
+                _p.unlink()
+                print(f"[Workflow-Models-Downloader] Removed stale frontend file: {_p.name}")
+            except OSError as _e:
+                print(f"[Workflow-Models-Downloader] Could not remove {_p.name}: {_e}")
+
 # Import and register the server routes
 from . import server
 

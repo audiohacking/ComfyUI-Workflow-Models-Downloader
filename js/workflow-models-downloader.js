@@ -2,8 +2,8 @@ import { api } from "../../scripts/api.js";
 import { app } from "../../scripts/app.js";
 import { $el } from "../../scripts/ui.js";
 
-const VERSION = "1.8.2";
-console.log(`[WMD] loading workflow-models-downloader.v182.js (build ${VERSION}, clipboard-safe Use This)`);
+const VERSION = "1.8.3";
+console.log(`[WMD] build ${VERSION} loaded from workflow-models-downloader.js`);
 
 // Common model directories in ComfyUI
 const MODEL_DIRECTORIES = [
@@ -2600,40 +2600,41 @@ class WorkflowModelsDownloader {
         document.body.appendChild(overlay);
     }
 
-    async useAlternative(modelIndex, altIndex) {
-        const model = this.models[modelIndex];
-        const alt = model?.alternatives?.[altIndex];
+    useAlternative(modelIndex, altIndex) {
+        // Intentionally no clipboard usage — navigator.clipboard is often
+        // unavailable under ComfyUI's local http:// origin and must not gate this action.
+        try {
+            const model = this.models[modelIndex];
+            const alt = model?.alternatives?.[altIndex];
 
-        if (!model || !alt) {
-            this.showNotification('Alternative not found', 'error');
-            return;
+            if (!model || !alt) {
+                this.showNotification('Alternative not found', 'error');
+                return;
+            }
+
+            const previousName = model.filename;
+            model.original_filename = previousName;
+            model.filename = alt.filename;
+            model.directory = alt.directory || model.directory;
+            model.exists = true;
+            model.local_size = alt.size || model.local_size || '';
+            model.alternatives = [];
+            model.using_alternative = true;
+
+            this.renderModels(this.models, {
+                total: this.models.length,
+                existing: this.models.filter(m => m.exists).length,
+                missing: this.models.filter(m => !m.exists).length
+            });
+
+            const msg = previousName === alt.filename
+                ? `Using local file: ${alt.filename}`
+                : `Using "${alt.filename}" instead of "${previousName}". Select this file in your workflow node.`;
+            this.showNotification(msg, 'success');
+        } catch (e) {
+            console.error('[WMD] useAlternative failed:', e);
+            this.showNotification(`Use This failed: ${e?.message || e}`, 'error');
         }
-
-        const previousName = model.filename;
-
-        // Adopt the local alternative in the models list
-        model.original_filename = previousName;
-        model.filename = alt.filename;
-        model.directory = alt.directory || model.directory;
-        model.exists = true;
-        model.local_size = alt.size || model.local_size || '';
-        model.alternatives = [];
-        model.using_alternative = true;
-
-        // Refresh row UI to show EXISTS
-        const summary = {
-            total: this.models.length,
-            existing: this.models.filter(m => m.exists).length,
-            missing: this.models.filter(m => !m.exists).length
-        };
-        this.renderModels(this.models, summary);
-
-        // Copy path when possible (clipboard may be unavailable on http://)
-        const copyMsg = previousName === alt.filename
-            ? `Using local file "${alt.filename}"`
-            : `Using "${alt.filename}" instead of "${previousName}". Update your workflow node to select this file.`;
-
-        await this.copyToClipboard(alt.filename, copyMsg);
     }
 
     async fuzzyMatch(index) {
