@@ -2,7 +2,8 @@ import { api } from "../../scripts/api.js";
 import { app } from "../../scripts/app.js";
 import { $el } from "../../scripts/ui.js";
 
-const VERSION = "1.8.1";
+const VERSION = "1.8.2";
+console.log(`[WMD] loading workflow-models-downloader.v182.js (build ${VERSION}, clipboard-safe Use This)`);
 
 // Common model directories in ComfyUI
 const MODEL_DIRECTORIES = [
