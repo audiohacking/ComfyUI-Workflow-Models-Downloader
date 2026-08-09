@@ -299,7 +299,8 @@ def add_to_download_history(download_info):
         'error': download_info.get('error', ''),
         'total_size': download_info.get('total_size', 0),
         'timestamp': datetime.datetime.now().isoformat(),
-        'directory': download_info.get('directory', '')
+        'directory': download_info.get('directory', ''),
+        'url': download_info.get('url', ''),
     }
 
     # If download completed successfully, invalidate folder cache so the file is discoverable
@@ -1227,10 +1228,18 @@ MODEL_FORMAT_PATTERNS = [
 ]
 
 
+def _normalize_model_relpath(path):
+    """Normalize model relative paths for comparison (ComfyUI lists use forward slashes)."""
+    if not path:
+        return path
+    return str(path).replace('\\', '/')
+
+
 def find_model_alternatives(filename, target_dir):
     """Find alternative versions of a model (different quantizations/formats)"""
     alternatives = []
-    filename_lower = filename.lower()
+    filename_norm = _normalize_model_relpath(filename).lower()
+    filename_lower = filename_norm
     base_name = None
 
     # Try to extract base name from filename
@@ -1259,8 +1268,8 @@ def find_model_alternatives(filename, target_dir):
             available_files = folder_paths.get_filename_list(check_dir)
 
             for available_file in available_files:
-                available_lower = available_file.lower()
-                available_base = os.path.splitext(os.path.basename(available_lower))[0]
+                available_norm = _normalize_model_relpath(available_file).lower()
+                available_base = os.path.splitext(os.path.basename(available_norm))[0]
 
                 # Remove common suffixes for comparison
                 for suffix in ['_fp16', '_fp32', '_bf16', '_fp8', '-fp16', '-fp32', '-bf16', '-fp8', '_fp8_e4m3fn']:
@@ -1268,45 +1277,55 @@ def find_model_alternatives(filename, target_dir):
                         available_base = available_base[:-len(suffix)]
                         break
 
+                # Skip the same file (also when only path separators differ)
+                if available_norm == filename_norm:
+                    continue
+
                 # Check if this could be an alternative
-                if available_file.lower() != filename_lower:
-                    # Check if base names are similar
-                    if base_name in available_base or available_base in base_name:
-                        # Get full path and size
-                        full_path = folder_paths.get_full_path(check_dir, available_file)
-                        size_str = None
-                        if full_path and os.path.exists(full_path):
-                            try:
-                                size_bytes = os.path.getsize(full_path)
-                                size_mb = size_bytes / (1024 * 1024)
-                                if size_mb >= 1024:
-                                    size_str = f"{size_mb/1024:.2f} GB"
-                                else:
-                                    size_str = f"{size_mb:.1f} MB"
-                            except Exception:
-                                pass
+                # Prefer comparing basename bases so subdirectory prefixes don't break matching
+                requested_base = os.path.splitext(os.path.basename(filename_norm))[0]
+                for suffix in ['_fp16', '_fp32', '_bf16', '_fp8', '-fp16', '-fp32', '-bf16', '-fp8', '_fp8_e4m3fn']:
+                    if requested_base.endswith(suffix):
+                        requested_base = requested_base[:-len(suffix)]
+                        break
+                compare_base = requested_base or base_name
 
-                        # Determine format type
-                        format_type = 'unknown'
-                        if 'gguf' in available_lower:
-                            format_type = 'GGUF'
-                        elif 'fp16' in available_lower:
-                            format_type = 'FP16'
-                        elif 'bf16' in available_lower:
-                            format_type = 'BF16'
-                        elif 'fp8' in available_lower:
-                            format_type = 'FP8'
-                        elif 'fp32' in available_lower:
-                            format_type = 'FP32'
-                        elif available_lower.endswith('.safetensors'):
-                            format_type = 'SafeTensors'
+                if compare_base and (compare_base in available_base or available_base in compare_base):
+                    # Get full path and size
+                    full_path = folder_paths.get_full_path(check_dir, available_file)
+                    size_str = None
+                    if full_path and os.path.exists(full_path):
+                        try:
+                            size_bytes = os.path.getsize(full_path)
+                            size_mb = size_bytes / (1024 * 1024)
+                            if size_mb >= 1024:
+                                size_str = f"{size_mb/1024:.2f} GB"
+                            else:
+                                size_str = f"{size_mb:.1f} MB"
+                        except Exception:
+                            pass
 
-                        alternatives.append({
-                            'filename': available_file,
-                            'directory': check_dir,
-                            'format': format_type,
-                            'size': size_str
-                        })
+                    # Determine format type
+                    format_type = 'unknown'
+                    if 'gguf' in available_norm:
+                        format_type = 'GGUF'
+                    elif 'fp16' in available_norm:
+                        format_type = 'FP16'
+                    elif 'bf16' in available_norm:
+                        format_type = 'BF16'
+                    elif 'fp8' in available_norm:
+                        format_type = 'FP8'
+                    elif 'fp32' in available_norm:
+                        format_type = 'FP32'
+                    elif available_norm.endswith('.safetensors'):
+                        format_type = 'SafeTensors'
+
+                    alternatives.append({
+                        'filename': available_file,
+                        'directory': check_dir,
+                        'format': format_type,
+                        'size': size_str
+                    })
         except Exception as e:
             logging.debug(f"[WMD] Error finding alternatives in {check_dir}: {e}")
 
@@ -1339,8 +1358,9 @@ def check_model_exists(target_dir, filename):
     This ensures we match exactly what ComfyUI can find and load."""
 
     # Handle subdirectories: "loras/subfolder" -> folder_type="loras", subpath="subfolder"
-    # Normalize path separators
-    target_dir_normalized = target_dir.replace('\\', '/')
+    # Normalize path separators so workflow Windows paths match ComfyUI's lists
+    target_dir_normalized = _normalize_model_relpath(target_dir)
+    filename = _normalize_model_relpath(filename)
     parts = target_dir_normalized.split('/')
     folder_type = parts[0]  # e.g., "loras"
     subpath = '/'.join(parts[1:]) if len(parts) > 1 else ''  # e.g., "qwen-image-lightning"
@@ -1361,13 +1381,17 @@ def check_model_exists(target_dir, filename):
             # Use ComfyUI's get_filename_list which returns all files ComfyUI can find
             # This respects extra_model_paths.yaml and subdirectory structure
             available_files = folder_paths.get_filename_list(check_dir)
+            available_by_norm = {
+                _normalize_model_relpath(f).lower(): f for f in available_files
+            }
 
             # Check both the relative filename (with subpath) and just the filename
             filenames_to_check = [relative_filename, filename]
             for fname in filenames_to_check:
-                if fname in available_files:
+                matched = available_by_norm.get(_normalize_model_relpath(fname).lower())
+                if matched:
                     # Found it - get the full path to check size
-                    full_path = folder_paths.get_full_path(check_dir, fname)
+                    full_path = folder_paths.get_full_path(check_dir, matched)
                     if full_path and os.path.exists(full_path):
                         try:
                             size_bytes = os.path.getsize(full_path)
@@ -2795,56 +2819,100 @@ async def lookup_by_hash(request):
         return web.json_response({'error': str(e)}, status=500)
 
 
+def _enqueue_download(url, filename, target_dir):
+    """
+    Shared entry point for ALL downloads in this extension.
+    Converts CivitAI URNs, attaches auth, and queues a resumable download
+    (aria2 or native Range/.partial with auto-retry).
+    Returns a response dict with success/download_id, or raises ValueError.
+    """
+    if not all([url, filename, target_dir]):
+        raise ValueError('Missing required fields (url, filename, directory)')
+
+    # Check if URL is actually a CivitAI URN and convert it
+    if is_civitai_urn(url):
+        civitai_url = civitai_urn_to_download_url(url)
+        if civitai_url:
+            logging.info(f"[WMD] Converted CivitAI URN to download URL: {url} -> {civitai_url}")
+            url = civitai_url
+        else:
+            raise ValueError('Invalid CivitAI URN format')
+
+    # Prepare auth headers / query tokens
+    headers = {}
+    if 'civitai.com' in url:
+        civitai_key = get_civitai_api_key()
+        if civitai_key:
+            if '?' in url:
+                url = f"{url}&token={civitai_key}"
+            else:
+                url = f"{url}?token={civitai_key}"
+        else:
+            logging.warning("[WMD] CivitAI download attempted without API key!")
+    elif 'huggingface.co' in url:
+        hf_token = get_huggingface_token()
+        if hf_token:
+            headers['Authorization'] = f'Bearer {hf_token}'
+
+    download_id = f"queued_{filename}_{int(time.time() * 1000)}".replace('/', '_').replace('\\', '_')
+
+    target_dir_normalized = target_dir.replace('/', os.sep).replace('\\', os.sep)
+    filename_normalized = filename.replace('/', os.sep).replace('\\', os.sep)
+    dest_path = os.path.join(folder_paths.models_dir, target_dir_normalized, filename_normalized)
+    os.makedirs(os.path.dirname(dest_path) or folder_paths.models_dir, exist_ok=True)
+
+    # Public URL without secrets (for history / retry UI)
+    public_url = url.split('&token=')[0].split('?token=')[0]
+
+    download_info = {
+        'download_id': download_id,
+        'url': url,
+        'dest_path': dest_path,
+        'filename': filename,
+        'directory': target_dir,
+        'headers': headers,
+        'public_url': public_url,
+    }
+
+    with download_queue_lock:
+        download_queue.append(download_info)
+
+    with download_lock:
+        download_progress[download_id] = {
+            'status': 'queued',
+            'progress': 0,
+            'filename': filename,
+            'total_size': 0,
+            'downloaded': 0,
+            'queued': True,
+            'url': public_url,
+            'directory': target_dir,
+        }
+
+    start_download_queue_worker()
+    logging.info(f"[WMD] Queued resumable download: {filename}")
+
+    return {
+        'success': True,
+        'download_id': download_id,
+        'queued': True,
+        'message': f'Added {filename} to download queue'
+    }
+
+
 @routes.post("/workflow-models/download-url")
 async def download_from_url(request):
-    """Download a model from a direct URL or CivitAI URN"""
+    """Download a model from a direct URL or CivitAI URN (resumable queue)."""
     try:
         data = await request.json()
-
-        url = data.get('url')
-        filename = data.get('filename')
-        target_dir = data.get('directory')
-
-        if not all([url, filename, target_dir]):
-            return web.json_response({'error': 'Missing required fields (url, filename, directory)'}, status=400)
-
-        # Check if URL is actually a CivitAI URN and convert it
-        if is_civitai_urn(url):
-            civitai_url = civitai_urn_to_download_url(url)
-            if civitai_url:
-                logging.info(f"[Workflow-Models-Downloader] Converted CivitAI URN to download URL: {url} -> {civitai_url}")
-                url = civitai_url
-            else:
-                return web.json_response({'error': 'Invalid CivitAI URN format'}, status=400)
-
-        # Generate download ID
-        download_id = f"direct_{filename}".replace('/', '_').replace('\\', '_')
-
-        # Check if already downloading
-        with download_lock:
-            if download_id in download_progress and download_progress[download_id].get('status') == 'downloading':
-                return web.json_response({'error': 'Already downloading'}, status=400)
-
-            download_progress[download_id] = {
-                'status': 'starting',
-                'progress': 0,
-                'filename': filename,
-                'total_size': 0,
-                'downloaded': 0
-            }
-
-        # Start download in background thread
-        thread = threading.Thread(
-            target=_download_from_url_thread,
-            args=(download_id, url, filename, target_dir)
+        result = _enqueue_download(
+            data.get('url'),
+            data.get('filename'),
+            data.get('directory')
         )
-        thread.start()
-
-        return web.json_response({
-            'success': True,
-            'download_id': download_id,
-            'message': f'Started downloading {filename}'
-        })
+        return web.json_response(result)
+    except ValueError as e:
+        return web.json_response({'error': str(e)}, status=400)
     except Exception as e:
         logging.error(f"[Workflow-Models-Downloader] Download URL error: {e}")
         return web.json_response({'error': str(e)}, status=500)
@@ -2852,7 +2920,7 @@ async def download_from_url(request):
 
 @routes.post("/workflow-models/download")
 async def download_model(request):
-    """Start downloading a model from HuggingFace"""
+    """Start downloading a model from HuggingFace (resumable queue)."""
     try:
         data = await request.json()
 
@@ -2860,39 +2928,15 @@ async def download_model(request):
         hf_path = data.get('hf_path')
         filename = data.get('filename')
         target_dir = data.get('directory')
-        force = data.get('force', False)  # Force re-download even if exists
 
         if not all([hf_repo, filename, target_dir]):
             return web.json_response({'error': 'Missing required fields'}, status=400)
 
-        # Generate download ID
-        download_id = f"{hf_repo}/{filename}".replace('/', '_')
-
-        # Check if already downloading
-        with download_lock:
-            if download_id in download_progress and download_progress[download_id].get('status') == 'downloading':
-                return web.json_response({'error': 'Already downloading'}, status=400)
-
-            download_progress[download_id] = {
-                'status': 'starting',
-                'progress': 0,
-                'filename': filename,
-                'total_size': 0,
-                'downloaded': 0
-            }
-
-        # Start download in background thread
-        thread = threading.Thread(
-            target=_download_model_thread,
-            args=(download_id, hf_repo, hf_path or filename, filename, target_dir)
-        )
-        thread.start()
-
-        return web.json_response({
-            'success': True,
-            'download_id': download_id,
-            'message': f'Started downloading {filename}'
-        })
+        url = f"https://huggingface.co/{hf_repo}/resolve/main/{hf_path or filename}"
+        result = _enqueue_download(url, filename, target_dir)
+        return web.json_response(result)
+    except ValueError as e:
+        return web.json_response({'error': str(e)}, status=400)
     except Exception as e:
         logging.error(f"[Workflow-Models-Downloader] Download start error: {e}")
         return web.json_response({'error': str(e)}, status=500)
@@ -2968,271 +3012,6 @@ async def delete_history_item_endpoint(request):
         return web.json_response({'error': 'Missing filename'}, status=400)
     except Exception as e:
         return web.json_response({'error': str(e)}, status=500)
-
-
-def _download_model_thread(download_id, hf_repo, hf_path, filename, target_dir):
-    """Background thread to download a model"""
-    try:
-        # Normalize path separators for the OS
-        target_dir_normalized = target_dir.replace('/', os.sep).replace('\\', os.sep)
-        target_path = os.path.join(folder_paths.models_dir, target_dir_normalized)
-
-        # Create directory if it doesn't exist
-        try:
-            os.makedirs(target_path, exist_ok=True)
-            logging.info(f"[Workflow-Models-Downloader] Target directory: {target_path}")
-        except Exception as dir_error:
-            logging.error(f"[Workflow-Models-Downloader] Failed to create directory {target_path}: {dir_error}")
-            raise
-
-        with download_lock:
-            download_progress[download_id]['status'] = 'downloading'
-
-        # Get HuggingFace token if available
-        hf_token = get_huggingface_token()
-        headers = {}
-        if hf_token:
-            headers['Authorization'] = f'Bearer {hf_token}'
-
-        # Get file size first
-        try:
-            url = f"https://huggingface.co/{hf_repo}/resolve/main/{hf_path}"
-            response = requests.head(url, allow_redirects=True, timeout=10, headers=headers)
-            total_size = int(response.headers.get('content-length', 0))
-            with download_lock:
-                download_progress[download_id]['total_size'] = total_size
-        except Exception:
-            total_size = 0
-
-        url = f"https://huggingface.co/{hf_repo}/resolve/main/{hf_path}"
-        # Normalize filename path separators and create subdirectories if needed
-        filename_normalized = filename.replace('/', os.sep).replace('\\', os.sep)
-        dest_file = os.path.join(target_path, filename_normalized)
-        # Create parent directory if filename contains subdirectories
-        dest_dir = os.path.dirname(dest_file)
-        if dest_dir and not os.path.exists(dest_dir):
-            os.makedirs(dest_dir, exist_ok=True)
-
-        success, error = _download_resumable(url, dest_file, download_id, headers)
-        if error == "Cancelled":
-            for path in (dest_file, dest_file + '.partial'):
-                try:
-                    if os.path.exists(path):
-                        os.remove(path)
-                except OSError:
-                    pass
-            cancelled_downloads.discard(download_id)
-            return
-        if not success:
-            raise Exception(error)
-
-        # Save to model_metadata.json (single source of truth)
-        hf_url = f"https://huggingface.co/{hf_repo}/resolve/main/{hf_path}"
-        metadata = load_model_metadata()
-        metadata[filename] = {
-            'filename': filename,
-            'url': hf_url,
-            'url_source': 'download',
-            'source': 'huggingface',
-            'hf_repo': hf_repo,
-            'hf_path': hf_path,
-            'type': target_dir,
-            'downloaded_at': time.strftime('%Y-%m-%dT%H:%M:%S')
-        }
-        save_model_metadata(metadata)
-
-        # Also keep in download history for UI
-        add_to_download_history({
-            'id': download_id,
-            'filename': filename,
-            'status': 'completed',
-            'total_size': download_progress.get(download_id, {}).get('total_size', 0),
-            'directory': target_dir,
-            'url': hf_url,
-            'hf_repo': hf_repo,
-            'hf_path': hf_path
-        })
-
-        logging.info(f"[Workflow-Models-Downloader] Downloaded: {filename}")
-
-    except requests.exceptions.HTTPError as e:
-        error_msg = str(e)
-        if e.response is not None:
-            status_code = e.response.status_code
-            if status_code in [401, 403]:
-                if 'huggingface.co' in url:
-                    error_msg = f"Unauthorized (HTTP {status_code}): HuggingFace token required. Go to File > Settings > Workflow Models Downloader to configure your HuggingFace token. Get one at https://huggingface.co/settings/tokens"
-                else:
-                    error_msg = f"Unauthorized (HTTP {status_code}): Authentication required for this model."
-            elif status_code == 404:
-                error_msg = f"Model not found (HTTP 404): The file may have been moved or deleted."
-        logging.error(f"[Workflow-Models-Downloader] Download error: {error_msg}")
-        with download_lock:
-            download_progress[download_id]['status'] = 'error'
-            download_progress[download_id]['error'] = error_msg
-        # Add to download history
-        add_to_download_history({
-            'id': download_id,
-            'filename': filename,
-            'status': 'error',
-            'error': error_msg,
-            'directory': target_dir
-        })
-    except Exception as e:
-        logging.error(f"[Workflow-Models-Downloader] Download error: {e}")
-        with download_lock:
-            download_progress[download_id]['status'] = 'error'
-            download_progress[download_id]['error'] = str(e)
-        # Add to download history
-        add_to_download_history({
-            'id': download_id,
-            'filename': filename,
-            'status': 'error',
-            'error': str(e),
-            'directory': target_dir
-        })
-    finally:
-        # Clean up cancelled flag
-        cancelled_downloads.discard(download_id)
-
-
-def _download_from_url_thread(download_id, url, filename, target_dir):
-    """Background thread to download a model from direct URL"""
-    try:
-        # Normalize path separators for the OS
-        target_dir_normalized = target_dir.replace('/', os.sep).replace('\\', os.sep)
-        target_path = os.path.join(folder_paths.models_dir, target_dir_normalized)
-
-        # Create directory if it doesn't exist
-        try:
-            os.makedirs(target_path, exist_ok=True)
-            logging.info(f"[Workflow-Models-Downloader] Target directory: {target_path}")
-        except Exception as dir_error:
-            logging.error(f"[Workflow-Models-Downloader] Failed to create directory {target_path}: {dir_error}")
-            raise
-
-        with download_lock:
-            download_progress[download_id]['status'] = 'downloading'
-
-        # Normalize filename path separators and create subdirectories if needed
-        filename_normalized = filename.replace('/', os.sep).replace('\\', os.sep)
-        dest_file = os.path.join(target_path, filename_normalized)
-        # Create parent directory if filename contains subdirectories
-        dest_dir = os.path.dirname(dest_file)
-        if dest_dir and not os.path.exists(dest_dir):
-            os.makedirs(dest_dir, exist_ok=True)
-
-        # Prepare headers based on URL source
-        headers = {}
-        if 'civitai.com' in url:
-            civitai_key = get_civitai_api_key()
-            logging.info(f"[WMD] CivitAI download - key configured: {bool(civitai_key)}")
-            if civitai_key:
-                # CivitAI uses token as query parameter
-                if '?' in url:
-                    url = f"{url}&token={civitai_key}"
-                else:
-                    url = f"{url}?token={civitai_key}"
-                logging.info(f"[WMD] CivitAI URL with token: {url[:80]}...")
-            else:
-                logging.warning("[WMD] CivitAI download attempted without API key!")
-        elif 'huggingface.co' in url:
-            hf_token = get_huggingface_token()
-            if hf_token:
-                headers['Authorization'] = f'Bearer {hf_token}'
-
-        success, error = _download_resumable(url, dest_file, download_id, headers)
-        if error == "Cancelled":
-            for path in (dest_file, dest_file + '.partial'):
-                try:
-                    if os.path.exists(path):
-                        os.remove(path)
-                except OSError:
-                    pass
-            cancelled_downloads.discard(download_id)
-            return
-        if not success:
-            raise Exception(error)
-
-        # Save to model_metadata.json (single source of truth)
-        clean_url = url.split('?')[0] if 'civitai.com' in url else url
-        source = 'civitai' if 'civitai.com' in url else ('huggingface' if 'huggingface.co' in url else 'direct')
-        hf_repo, hf_path = extract_huggingface_info(url)
-
-        metadata = load_model_metadata()
-        entry = {
-            'filename': filename,
-            'url': clean_url,
-            'url_source': 'download',
-            'source': source,
-            'type': target_dir,
-            'downloaded_at': time.strftime('%Y-%m-%dT%H:%M:%S')
-        }
-        if hf_repo:
-            entry['hf_repo'] = hf_repo
-            entry['hf_path'] = hf_path
-        if 'civitai.com' in url:
-            # Try to extract model ID
-            match = re.search(r'/models/(\d+)', url)
-            if match:
-                entry['civitai_model_id'] = match.group(1)
-        metadata[filename] = entry
-        save_model_metadata(metadata)
-
-        # Also keep in download history for UI
-        add_to_download_history({
-            'id': download_id,
-            'filename': filename,
-            'status': 'completed',
-            'total_size': download_progress.get(download_id, {}).get('total_size', 0),
-            'directory': target_dir,
-            'url': clean_url,
-            'source': source
-        })
-
-        logging.info(f"[Workflow-Models-Downloader] Downloaded from URL: {filename}")
-
-    except requests.exceptions.HTTPError as e:
-        error_msg = str(e)
-        if e.response is not None:
-            status_code = e.response.status_code
-            if status_code in [401, 403]:
-                if 'huggingface.co' in url:
-                    error_msg = f"Unauthorized (HTTP {status_code}): HuggingFace token required. Go to File > Settings > Workflow Models Downloader to configure your HuggingFace token. Get one at https://huggingface.co/settings/tokens"
-                elif 'civitai.com' in url:
-                    error_msg = f"Unauthorized (HTTP {status_code}): CivitAI API key required. Go to File > Settings > Workflow Models Downloader to configure your CivitAI API key."
-                else:
-                    error_msg = f"Unauthorized (HTTP {status_code}): Authentication required for this model."
-            elif status_code == 404:
-                error_msg = f"Model not found (HTTP 404): The file may have been moved or deleted."
-        logging.error(f"[Workflow-Models-Downloader] URL download error: {error_msg}")
-        with download_lock:
-            download_progress[download_id]['status'] = 'error'
-            download_progress[download_id]['error'] = error_msg
-        # Add to download history
-        add_to_download_history({
-            'id': download_id,
-            'filename': filename,
-            'status': 'error',
-            'error': error_msg,
-            'directory': target_dir
-        })
-    except Exception as e:
-        logging.error(f"[Workflow-Models-Downloader] URL download error: {e}")
-        with download_lock:
-            download_progress[download_id]['status'] = 'error'
-            download_progress[download_id]['error'] = str(e)
-        # Add to download history
-        add_to_download_history({
-            'id': download_id,
-            'filename': filename,
-            'status': 'error',
-            'error': str(e),
-            'directory': target_dir
-        })
-    finally:
-        # Clean up cancelled flag
-        cancelled_downloads.discard(download_id)
 
 
 @routes.get("/workflow-models/version")
@@ -4723,6 +4502,11 @@ async def analyze_url_endpoint(request):
 # aria2 Integration with Resume Support
 # ============================================================================
 
+MAX_DOWNLOAD_RETRIES = 25
+RETRY_BASE_DELAY_SEC = 2
+RETRY_MAX_DELAY_SEC = 60
+
+
 def check_aria2_available():
     """Check if aria2c is installed and available"""
     try:
@@ -4735,14 +4519,85 @@ def check_aria2_available():
     return False
 
 
+def _is_non_retryable_download_error(error):
+    """Return True for errors that should not be auto-retried (auth, missing, cancel)."""
+    if not error or error == "Cancelled":
+        return True
+    err = str(error).lower()
+    if re.search(r'\b(401|403|404)\b', err):
+        return True
+    if 'unauthorized' in err or 'forbidden' in err:
+        return True
+    if 'model not found' in err or 'file not found' in err:
+        return True
+    return False
+
+
+def _format_http_download_error(exc, url=''):
+    """Turn HTTPError into a user-facing message."""
+    error_msg = str(exc)
+    response = getattr(exc, 'response', None)
+    if response is not None:
+        status_code = response.status_code
+        if status_code in [401, 403]:
+            if 'huggingface.co' in (url or ''):
+                error_msg = (
+                    f"Unauthorized (HTTP {status_code}): HuggingFace token required. "
+                    "Go to File > Settings > Workflow Models Downloader to configure your HuggingFace token. "
+                    "Get one at https://huggingface.co/settings/tokens"
+                )
+            elif 'civitai.com' in (url or ''):
+                error_msg = (
+                    f"Unauthorized (HTTP {status_code}): CivitAI API key required. "
+                    "Go to File > Settings > Workflow Models Downloader to configure your CivitAI API key."
+                )
+            else:
+                error_msg = f"Unauthorized (HTTP {status_code}): Authentication required for this model."
+        elif status_code == 404:
+            error_msg = "Model not found (HTTP 404): The file may have been moved or deleted."
+    return error_msg
+
+
+def _prepare_resume_files(url, dest_path, headers=None):
+    """
+    Prepare destination for resumable download.
+    - Incomplete leftover final files (from older non-resume path) become .partial
+    - Complete existing files (re-download) are removed so a fresh download can start
+    """
+    partial_path = dest_path + '.partial'
+    if os.path.exists(partial_path) or not os.path.exists(dest_path):
+        return
+
+    existing = os.path.getsize(dest_path)
+    expected = 0
+    try:
+        head = requests.head(url, allow_redirects=True, timeout=10, headers=headers or {})
+        expected = int(head.headers.get('content-length', 0) or 0)
+    except Exception:
+        pass
+
+    try:
+        if expected > 0 and existing >= expected:
+            os.remove(dest_path)
+            logging.info(f"[WMD] Removed complete file for re-download: {dest_path}")
+        else:
+            os.rename(dest_path, partial_path)
+            logging.info(
+                f"[WMD] Adopted incomplete file as partial ({existing} bytes): {dest_path}"
+            )
+    except OSError as e:
+        logging.warning(f"[WMD] Could not prepare resume files: {e}")
+
+
 def _download_with_aria2(url, dest_path, download_id, headers=None):
-    """Download using aria2c with resume support"""
+    """Download using aria2c with resume support. Does not manage active_download_count."""
     try:
         aria2_path = shutil.which('aria2c')
         if not aria2_path:
             return False, "aria2c not found"
 
-        # Native resume uses .partial; aria2 continues the final filename
+        _prepare_resume_files(url, dest_path, headers)
+        # aria2 resumes the final filename; move .partial back if present
         partial_path = dest_path + '.partial'
         if os.path.exists(partial_path) and not os.path.exists(dest_path):
             try:
@@ -4752,21 +4607,20 @@ def _download_with_aria2(url, dest_path, download_id, headers=None):
 
         dest_dir = os.path.dirname(dest_path)
         dest_file = os.path.basename(dest_path)
-        if dest_dir:
-            os.makedirs(dest_dir, exist_ok=True)
+        os.makedirs(dest_dir, exist_ok=True)
 
         cmd = [
             aria2_path,
             '--dir=' + dest_dir,
             '--out=' + dest_file,
-            '--continue=true',
+            '--continue=true',           # Resume support
             '--max-connection-per-server=4',
             '--split=4',
             '--min-split-size=1M',
             '--file-allocation=none',
             '--console-log-level=error',
             '--summary-interval=1',
-            '--max-tries=1',
+            '--max-tries=1',             # We handle retries ourselves
             url
         ]
 
@@ -4775,9 +4629,12 @@ def _download_with_aria2(url, dest_path, download_id, headers=None):
                 cmd.append(f'--header={key}: {value}')
 
         with download_lock:
-            download_progress[download_id]['status'] = 'downloading'
-            download_progress[download_id]['method'] = 'aria2'
+            if download_id in download_progress:
+                download_progress[download_id]['status'] = 'downloading'
+                download_progress[download_id]['method'] = 'aria2'
+                download_progress[download_id]['error'] = None
 
+        # Run aria2c process
         process = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -4785,7 +4642,9 @@ def _download_with_aria2(url, dest_path, download_id, headers=None):
             universal_newlines=True
         )
 
+        # Monitor process
         while True:
+            # Check for cancellation
             if download_id in cancelled_downloads:
                 process.terminate()
                 try:
@@ -4794,12 +4653,16 @@ def _download_with_aria2(url, dest_path, download_id, headers=None):
                     process.kill()
                 return False, "Cancelled"
 
+            # Check if process completed
             poll = process.poll()
             if poll is not None:
                 break
 
+            # Try to read progress (aria2c outputs progress to stderr)
             try:
                 time.sleep(0.5)
+
+                # Check file size for progress
                 if os.path.exists(dest_path):
                     current_size = os.path.getsize(dest_path)
                     with download_lock:
@@ -4810,6 +4673,7 @@ def _download_with_aria2(url, dest_path, download_id, headers=None):
             except Exception:
                 pass
 
+        # Check result
         if process.returncode == 0:
             with download_lock:
                 download_progress[download_id]['status'] = 'completed'
@@ -4817,34 +4681,20 @@ def _download_with_aria2(url, dest_path, download_id, headers=None):
             return True, None
         else:
             stderr = process.stderr.read() if process.stderr else 'Unknown error'
-            return False, stderr
+            return False, stderr.strip() if isinstance(stderr, str) else str(stderr)
 
     except Exception as e:
         return False, str(e)
 
 
 def _download_native_with_resume(url, dest_path, download_id, headers=None):
-    """Download using requests with resume support (.partial file tracking)"""
+    """Download using requests with resume support (.partial file tracking)."""
     partial_path = dest_path + '.partial'
     resume_byte = 0
 
-    # Adopt incomplete leftovers from older non-resume downloads; replace complete files on re-download
-    if not os.path.exists(partial_path) and os.path.exists(dest_path):
-        existing = os.path.getsize(dest_path)
-        expected = 0
-        try:
-            head = requests.head(url, allow_redirects=True, timeout=10, headers=headers or {})
-            expected = int(head.headers.get('content-length', 0) or 0)
-        except Exception:
-            pass
-        try:
-            if expected > 0 and existing >= expected:
-                os.remove(dest_path)
-            else:
-                os.rename(dest_path, partial_path)
-        except OSError:
-            pass
+    _prepare_resume_files(url, dest_path, headers)
 
+    # Check for existing partial download
     if os.path.exists(partial_path):
         resume_byte = os.path.getsize(partial_path)
         if resume_byte > 0:
@@ -4855,21 +4705,15 @@ def _download_native_with_resume(url, dest_path, download_id, headers=None):
         req_headers['Range'] = f'bytes={resume_byte}-'
 
     try:
+        # Longer read timeout; connect timeout stays modest
         response = requests.get(
             url, stream=True, timeout=(30, 120), allow_redirects=True, headers=req_headers
         )
 
-        if resume_byte > 0 and response.status_code == 416:
-            # Already fully downloaded
-            if os.path.exists(dest_path):
-                os.remove(dest_path)
-            os.rename(partial_path, dest_path)
-            with download_lock:
-                download_progress[download_id]['status'] = 'completed'
-                download_progress[download_id]['progress'] = 100
-            return True, None
-
+        # Check if server supports resume
         if resume_byte > 0 and response.status_code != 206:
+            # Server doesn't support resume, start from beginning
+            logging.warning("[WMD] Server did not return 206 for Range request; restarting download")
             resume_byte = 0
             response.close()
             response = requests.get(
@@ -4880,6 +4724,7 @@ def _download_native_with_resume(url, dest_path, download_id, headers=None):
 
         total_size = int(response.headers.get('content-length', 0) or 0)
         if resume_byte > 0:
+            # Prefer Content-Range total when present: bytes start-end/total
             content_range = response.headers.get('content-range', '')
             range_match = re.search(r'/(\d+)$', content_range)
             if range_match:
@@ -4888,10 +4733,13 @@ def _download_native_with_resume(url, dest_path, download_id, headers=None):
                 total_size += resume_byte
 
         with download_lock:
-            download_progress[download_id]['total_size'] = total_size
-            download_progress[download_id]['status'] = 'downloading'
-            download_progress[download_id]['method'] = 'native_resume'
+            if download_id in download_progress:
+                download_progress[download_id]['total_size'] = total_size
+                download_progress[download_id]['status'] = 'downloading'
+                download_progress[download_id]['method'] = 'native_resume'
+                download_progress[download_id]['error'] = None
 
+        # Open file in append mode if resuming
         mode = 'ab' if resume_byte > 0 else 'wb'
         downloaded = resume_byte
         dest_dir = os.path.dirname(dest_path)
@@ -4899,7 +4747,8 @@ def _download_native_with_resume(url, dest_path, download_id, headers=None):
             os.makedirs(dest_dir, exist_ok=True)
 
         with open(partial_path, mode) as f:
-            for chunk in response.iter_content(chunk_size=1024 * 1024):
+            for chunk in response.iter_content(chunk_size=1024 * 1024):  # 1MB chunks
+                # Check for cancellation
                 if download_id in cancelled_downloads:
                     return False, "Cancelled"
 
@@ -4911,6 +4760,7 @@ def _download_native_with_resume(url, dest_path, download_id, headers=None):
                         if total_size > 0:
                             download_progress[download_id]['progress'] = int((downloaded / total_size) * 100)
 
+        # Rename partial to final
         if os.path.exists(dest_path):
             os.remove(dest_path)
         os.rename(partial_path, dest_path)
@@ -4921,25 +4771,43 @@ def _download_native_with_resume(url, dest_path, download_id, headers=None):
 
         return True, None
 
+    except requests.exceptions.HTTPError as e:
+        # Keep partial file for resume
+        return False, _format_http_download_error(e, url)
     except Exception as e:
+        # Keep partial file for resume
         return False, str(e)
 
 
-def _download_resumable(url, dest_path, download_id, headers=None, max_retries=25):
-    """Download via aria2 or native resume, retrying transient connection failures."""
+def _download_resumable(url, dest_path, download_id, headers=None):
+    """
+    Download with aria2 (if available) or native Range/partial resume.
+    Automatically retries transient connection failures and resumes from partial data.
+    """
     use_aria2 = check_aria2_available()
+    method = 'aria2' if use_aria2 else 'native_resume'
     last_error = None
 
-    for attempt in range(1, max_retries + 1):
+    logging.info(f"[WMD] Starting resumable download via {method}: {os.path.basename(dest_path)}")
+
+    for attempt in range(1, MAX_DOWNLOAD_RETRIES + 1):
         if download_id in cancelled_downloads:
             return False, "Cancelled"
 
         if attempt > 1:
-            delay = min(2 * (2 ** (attempt - 2)), 60)
-            logging.warning(f"[WMD] Resume retry {attempt}/{max_retries} in {delay}s: {last_error}")
+            delay = min(RETRY_BASE_DELAY_SEC * (2 ** (attempt - 2)), RETRY_MAX_DELAY_SEC)
+            logging.warning(
+                f"[WMD] Connection lost; resume retry {attempt}/{MAX_DOWNLOAD_RETRIES} "
+                f"in {delay}s — {last_error}"
+            )
             with download_lock:
                 if download_id in download_progress:
                     download_progress[download_id]['status'] = 'downloading'
+                    download_progress[download_id]['retry'] = attempt
+                    download_progress[download_id]['error'] = (
+                        f"Connection lost, resuming (attempt {attempt}/{MAX_DOWNLOAD_RETRIES})..."
+                    )
+
             slept = 0.0
             while slept < delay:
                 if download_id in cancelled_downloads:
@@ -4954,13 +4822,14 @@ def _download_resumable(url, dest_path, download_id, headers=None, max_retries=2
             success, error = _download_native_with_resume(url, dest_path, download_id, headers)
 
         if success:
+            with download_lock:
+                if download_id in download_progress:
+                    download_progress[download_id].pop('retry', None)
+                    download_progress[download_id]['error'] = None
             return True, None
 
         last_error = error
-        if error == "Cancelled":
-            return False, error
-        err = str(error).lower()
-        if re.search(r'\b(401|403|404)\b', err) or 'unauthorized' in err or 'forbidden' in err:
+        if _is_non_retryable_download_error(error):
             return False, error
 
     return False, last_error or "Max resume retries exceeded"
@@ -5050,21 +4919,44 @@ def _process_queued_download(download_info):
                 'filename': filename,
                 'status': 'error',
                 'error': error,
-                'directory': os.path.dirname(dest_path)
+                'directory': download_info.get('directory') or os.path.dirname(dest_path),
+                'url': download_info.get('public_url', ''),
             })
 
         # Cache URL on success
         if success:
+            public_url = download_info.get('public_url') or url.split('&token=')[0].split('?token=')[0]
             source = 'civitai' if 'civitai.com' in url else ('huggingface' if 'huggingface.co' in url else 'direct')
             hf_repo, hf_path = extract_huggingface_info(url)
-            _cache_download_url(filename, url, source, hf_repo=hf_repo, hf_path=hf_path)
+            _cache_download_url(filename, public_url, source, hf_repo=hf_repo, hf_path=hf_path)
+
+            # Persist to model_metadata.json (single source of truth)
+            try:
+                metadata = load_model_metadata()
+                entry = {
+                    'filename': filename,
+                    'url': public_url,
+                    'url_source': 'download',
+                    'source': source,
+                    'type': download_info.get('directory', ''),
+                    'downloaded_at': time.strftime('%Y-%m-%dT%H:%M:%S')
+                }
+                if hf_repo:
+                    entry['hf_repo'] = hf_repo
+                    entry['hf_path'] = hf_path
+                metadata[filename] = entry
+                save_model_metadata(metadata)
+            except Exception as meta_err:
+                logging.warning(f"[WMD] Failed to save model metadata: {meta_err}")
+
             # Add to download history
             add_to_download_history({
                 'id': download_id,
                 'filename': filename,
                 'status': 'completed',
                 'total_size': download_progress.get(download_id, {}).get('total_size', 0),
-                'directory': os.path.dirname(dest_path)
+                'directory': download_info.get('directory') or os.path.dirname(dest_path),
+                'url': public_url,
             })
             logging.info(f"[WMD] Download completed: {filename}")
 
@@ -5079,7 +4971,8 @@ def _process_queued_download(download_info):
             'filename': filename,
             'status': 'error',
             'error': str(e),
-            'directory': os.path.dirname(dest_path) if dest_path else ''
+            'directory': download_info.get('directory', ''),
+            'url': download_info.get('public_url', ''),
         })
     finally:
         with download_queue_lock:
@@ -5089,83 +4982,17 @@ def _process_queued_download(download_info):
 
 @routes.post("/workflow-models/queue-download")
 async def queue_download_endpoint(request):
-    """Add a download to the queue"""
+    """Add a download to the queue (canonical resumable download API)."""
     try:
         data = await request.json()
-
-        url = data.get('url')
-        filename = data.get('filename')
-        target_dir = data.get('directory')
-
-        if not all([url, filename, target_dir]):
-            return web.json_response({'error': 'Missing required fields'}, status=400)
-
-        # Check if URL is actually a CivitAI URN and convert it
-        if is_civitai_urn(url):
-            civitai_url = civitai_urn_to_download_url(url)
-            if civitai_url:
-                logging.info(f"[WMD] Converted CivitAI URN to download URL: {url} -> {civitai_url}")
-                url = civitai_url
-            else:
-                return web.json_response({'error': 'Invalid CivitAI URN format'}, status=400)
-
-        # Generate download ID
-        download_id = f"queued_{filename}_{int(asyncio.get_event_loop().time() * 1000)}".replace('/', '_').replace('\\', '_')
-
-        # Prepare headers
-        headers = {}
-        if 'civitai.com' in url:
-            civitai_key = get_civitai_api_key()
-            if civitai_key:
-                if '?' in url:
-                    url = f"{url}&token={civitai_key}"
-                else:
-                    url = f"{url}?token={civitai_key}"
-        elif 'huggingface.co' in url:
-            hf_token = get_huggingface_token()
-            if hf_token:
-                headers['Authorization'] = f'Bearer {hf_token}'
-
-        # Normalize path
-        target_dir_normalized = target_dir.replace('/', os.sep).replace('\\', os.sep)
-        dest_path = os.path.join(folder_paths.models_dir, target_dir_normalized, filename)
-
-        # Create directory
-        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-
-        # Add to queue
-        download_info = {
-            'download_id': download_id,
-            'url': url,
-            'dest_path': dest_path,
-            'filename': filename,
-            'headers': headers
-        }
-
-        with download_queue_lock:
-            download_queue.append(download_info)
-
-        # Initialize progress tracking
-        with download_lock:
-            download_progress[download_id] = {
-                'status': 'queued',
-                'progress': 0,
-                'filename': filename,
-                'total_size': 0,
-                'downloaded': 0,
-                'queued': True
-            }
-
-        # Ensure queue worker is running
-        start_download_queue_worker()
-
-        return web.json_response({
-            'success': True,
-            'download_id': download_id,
-            'queued': True,
-            'message': f'Added {filename} to download queue'
-        })
-
+        result = _enqueue_download(
+            data.get('url'),
+            data.get('filename'),
+            data.get('directory')
+        )
+        return web.json_response(result)
+    except ValueError as e:
+        return web.json_response({'error': str(e)}, status=400)
     except Exception as e:
         logging.error(f"[WMD] Queue download error: {e}")
         return web.json_response({'error': str(e)}, status=500)

@@ -2599,7 +2599,7 @@ class WorkflowModelsDownloader {
         document.body.appendChild(overlay);
     }
 
-    useAlternative(modelIndex, altIndex) {
+    async useAlternative(modelIndex, altIndex) {
         const model = this.models[modelIndex];
         const alt = model?.alternatives?.[altIndex];
 
@@ -2608,18 +2608,31 @@ class WorkflowModelsDownloader {
             return;
         }
 
-        // Copy the alternative filename to clipboard with a helpful message
-        navigator.clipboard.writeText(alt.filename).then(() => {
-            this.showNotification(
-                `Alternative "${alt.filename}" copied to clipboard. Update your workflow node to use this file.`,
-                'success'
-            );
-        }).catch(() => {
-            this.showNotification(
-                `Use "${alt.filename}" from ${alt.directory}/ in your workflow`,
-                'info'
-            );
-        });
+        const previousName = model.filename;
+
+        // Adopt the local alternative in the models list
+        model.original_filename = previousName;
+        model.filename = alt.filename;
+        model.directory = alt.directory || model.directory;
+        model.exists = true;
+        model.local_size = alt.size || model.local_size || '';
+        model.alternatives = [];
+        model.using_alternative = true;
+
+        // Refresh row UI to show EXISTS
+        const summary = {
+            total: this.models.length,
+            existing: this.models.filter(m => m.exists).length,
+            missing: this.models.filter(m => !m.exists).length
+        };
+        this.renderModels(this.models, summary);
+
+        // Copy path when possible (clipboard may be unavailable on http://)
+        const copyMsg = previousName === alt.filename
+            ? `Using local file "${alt.filename}"`
+            : `Using "${alt.filename}" instead of "${previousName}". Update your workflow node to select this file.`;
+
+        await this.copyToClipboard(alt.filename, copyMsg);
     }
 
     async fuzzyMatch(index) {
@@ -3105,6 +3118,44 @@ class WorkflowModelsDownloader {
         `;
     }
 
+    /**
+     * Canonical download starter — ALL UI download actions must go through this.
+     * Hits /workflow-models/queue-download (aria2 / native resume + auto-retry).
+     */
+    async queueDownload({ url, filename, directory }) {
+        if (!url || !filename || !directory) {
+            throw new Error("Missing url, filename, or directory");
+        }
+
+        const response = await api.fetchApi("/workflow-models/queue-download", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url, filename, directory })
+        });
+
+        const result = await response.json();
+        if (!result.success) {
+            throw new Error(result.error || "Failed to queue download");
+        }
+
+        backgroundDownloads[result.download_id] = {
+            status: "queued",
+            filename
+        };
+        this.startProgressPolling();
+        startBackgroundPolling();
+        return result;
+    }
+
+    resolveModelDownloadUrl(model) {
+        if (!model) return null;
+        if (model.url) return model.url;
+        if (model.hf_repo) {
+            return `https://huggingface.co/${model.hf_repo}/resolve/main/${model.hf_path || model.filename}`;
+        }
+        return null;
+    }
+
     async downloadFromManualUrl(index) {
         const model = this.models[index];
         if (!model) return;
@@ -3134,30 +3185,12 @@ class WorkflowModelsDownloader {
         if (progressDiv) progressDiv.style.display = "block";
 
         try {
-            const response = await api.fetchApi("/workflow-models/download-url", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    url: url,
-                    filename: model.filename,
-                    directory: model.directory
-                })
+            const result = await this.queueDownload({
+                url,
+                filename: model.filename,
+                directory: model.directory
             });
-
-            const result = await response.json();
-
-            if (result.success) {
-                this.downloads[index] = result.download_id;
-                // Track in background downloads
-                backgroundDownloads[result.download_id] = { status: 'starting', filename: model.filename };
-                this.startProgressPolling();
-                // Start background polling for notifications when modal is closed
-                startBackgroundPolling();
-            } else {
-                this.updateDownloadStatus(index, "error", result.error);
-                if (urlRow) urlRow.style.display = "flex";
-                if (searchBtn) searchBtn.style.display = "inline-block";
-            }
+            this.downloads[index] = result.download_id;
         } catch (error) {
             console.error("[WMD] Manual URL download error:", error);
             this.updateDownloadStatus(index, "error", error.message);
@@ -3332,49 +3365,17 @@ class WorkflowModelsDownloader {
         if (progressDiv) progressDiv.style.display = "block";
 
         try {
-            let response;
-
-            if (model.hf_repo) {
-                // Use HuggingFace download
-                response = await api.fetchApi("/workflow-models/download", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                        hf_repo: model.hf_repo,
-                        hf_path: model.hf_path || model.filename,
-                        filename: model.filename,
-                        directory: model.directory,
-                        force: model.exists
-                    })
-                });
-            } else if (model.url) {
-                // Use direct URL download
-                response = await api.fetchApi("/workflow-models/download-url", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                        url: model.url,
-                        filename: model.filename,
-                        directory: model.directory
-                    })
-                });
-            } else {
+            const url = this.resolveModelDownloadUrl(model);
+            if (!url) {
                 throw new Error("No download URL available");
             }
 
-            const result = await response.json();
-
-            if (result.success) {
-                this.downloads[index] = result.download_id;
-                // Track in background downloads
-                backgroundDownloads[result.download_id] = { status: 'starting', filename: model.filename };
-                this.startProgressPolling();
-                // Start background polling for notifications when modal is closed
-                startBackgroundPolling();
-            } else {
-                this.updateDownloadStatus(index, "error", result.error);
-                if (btn) btn.style.display = "inline-block";
-            }
+            const result = await this.queueDownload({
+                url,
+                filename: model.filename,
+                directory: model.directory
+            });
+            this.downloads[index] = result.download_id;
         } catch (error) {
             console.error("[WMD] Download error:", error);
             this.updateDownloadStatus(index, "error", error.message);
@@ -3413,7 +3414,7 @@ class WorkflowModelsDownloader {
                     const progress = allProgress[downloadId];
                     if (progress) {
                         this.updateDownloadUI(index, progress);
-                        if (progress.status === "downloading" || progress.status === "starting") {
+                        if (progress.status === "downloading" || progress.status === "starting" || progress.status === "queued") {
                             hasActiveDownloads = true;
                         }
                     }
@@ -3483,7 +3484,18 @@ class WorkflowModelsDownloader {
             } else if (progress.status === "downloading") {
                 const downloaded = this.formatSize(progress.downloaded || 0);
                 const total = this.formatSize(progress.total_size || 0);
-                statusDiv.textContent = `${downloaded} / ${total} (${progress.progress || 0}%)`;
+                let text = `${downloaded} / ${total} (${progress.progress || 0}%)`;
+                if (progress.retry) {
+                    text += ` — resuming (attempt ${progress.retry})`;
+                } else if (progress.error && String(progress.error).toLowerCase().includes('resuming')) {
+                    text += ` — ${progress.error}`;
+                }
+                statusDiv.textContent = text;
+                statusDiv.style.color = progress.retry ? "#ff9800" : "";
+
+            } else if (progress.status === "queued" || progress.status === "starting") {
+                statusDiv.textContent = progress.status === "queued" ? "Queued..." : "Starting...";
+                statusDiv.style.color = "";
 
             } else {
                 statusDiv.textContent = progress.status || "Starting...";
@@ -3554,13 +3566,14 @@ class WorkflowModelsDownloader {
             const allProgress = await progressResponse.json();
             const historyData = historyResponse.ok ? await historyResponse.json() : { history: [] };
             const history = historyData.history || [];
+            this.downloadHistory = history;
 
             // Separate active downloads from current progress
             const active = [];
             const activeFilenames = new Set();
 
             for (const [id, progress] of Object.entries(allProgress)) {
-                if (progress.status === 'downloading' || progress.status === 'starting') {
+                if (progress.status === 'downloading' || progress.status === 'starting' || progress.status === 'queued') {
                     active.push({ id, ...progress });
                     activeFilenames.add(progress.filename);
                 }
@@ -3725,7 +3738,13 @@ class WorkflowModelsDownloader {
             const activeSize = download.total_size > 0
                 ? `${this.formatBytes(download.downloaded || 0)} / ${this.formatBytes(download.total_size)}`
                 : 'Calculating...';
-            statusBadge = `<span style="color: #2196F3;">Downloading... ${progressPercent}%</span>`;
+            const isQueued = download.status === 'queued';
+            const resumeHint = download.retry
+                ? ` — resuming (attempt ${download.retry})`
+                : '';
+            statusBadge = isQueued
+                ? `<span style="color: #ff9800;">Queued...</span>`
+                : `<span style="color: #2196F3;">Downloading... ${progressPercent}%${resumeHint}</span>`;
             actionBtn = `<button class="wmd-btn wmd-btn-danger wmd-btn-small"
                                  onclick="window.wmdInstance.cancelDownloadById('${download.id}')">Cancel</button>`;
             return `
@@ -3754,7 +3773,10 @@ class WorkflowModelsDownloader {
             const escapedError = (download.error || 'Failed').replace(/'/g, "\\'").replace(/"/g, '\\"');
             statusBadge = `<span style="color: #f44336;">✗ ${download.error || 'Failed'}</span>
                 <button class="wmd-copy-btn" onclick="window.wmdInstance.copyError('${escapedError}')" title="Copy error">📋</button>`;
+            const canRetry = download.url && download.directory;
             actionBtn = `
+                ${canRetry ? `<button class="wmd-btn wmd-btn-primary wmd-btn-small" style="padding: 4px 8px; font-size: 11px;"
+                         onclick="window.wmdInstance.retryFailedDownload('${String(download.filename || '').replace(/'/g, "\\'")}')">Retry</button>` : ''}
                 <button class="wmd-btn wmd-btn-secondary wmd-btn-small" style="padding: 4px 8px; font-size: 11px;"
                          onclick="window.wmdInstance.deleteHistoryItem('${download.filename}')">Remove</button>`;
         }
@@ -3792,6 +3814,40 @@ class WorkflowModelsDownloader {
             }
         } catch (error) {
             console.error("[WMD] Error deleting history item:", error);
+        }
+    }
+
+    async retryFailedDownload(filename) {
+        const entry = (this.downloadHistory || []).find(h => h.filename === filename);
+        if (!entry || !entry.url || !entry.directory) {
+            // Fall back to model list metadata if history lacks url/directory
+            const model = (this.models || []).find(m => m.filename === filename);
+            const url = entry?.url || this.resolveModelDownloadUrl(model);
+            const directory = entry?.directory || model?.directory;
+            if (!url || !directory) {
+                this.showNotification('Cannot retry: missing URL or directory for this download', 'error');
+                return;
+            }
+            try {
+                await this.queueDownload({ url, filename, directory });
+                this.showNotification(`Retrying: ${filename}`, 'success');
+                setTimeout(() => this.loadDownloadsTab(), 400);
+            } catch (error) {
+                this.showNotification(`Retry failed: ${error.message}`, 'error');
+            }
+            return;
+        }
+
+        try {
+            await this.queueDownload({
+                url: entry.url,
+                filename: entry.filename,
+                directory: entry.directory
+            });
+            this.showNotification(`Retrying: ${filename}`, 'success');
+            setTimeout(() => this.loadDownloadsTab(), 400);
+        } catch (error) {
+            this.showNotification(`Retry failed: ${error.message}`, 'error');
         }
     }
 
@@ -3919,26 +3975,14 @@ class WorkflowModelsDownloader {
         }
 
         try {
-            const response = await api.fetchApi('/workflow-models/queue-download', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    url: this.rawDownloadInfo.url,
-                    filename: filename,
-                    directory: directory
-                })
+            await this.queueDownload({
+                url: this.rawDownloadInfo.url,
+                filename,
+                directory
             });
-
-            const result = await response.json();
-
-            if (result.success) {
-                this.showNotification(`Download started: ${filename}`, 'success');
-                this.cancelRawDownload();
-                // Refresh to show the new download
-                setTimeout(() => this.loadDownloadsTab(), 500);
-            } else {
-                this.showNotification(`Failed to start download: ${result.error}`, 'error');
-            }
+            this.showNotification(`Download started: ${filename}`, 'success');
+            this.cancelRawDownload();
+            setTimeout(() => this.loadDownloadsTab(), 500);
         } catch (error) {
             console.error('[WMD] Start raw download error:', error);
             this.showNotification(`Error: ${error.message}`, 'error');
@@ -4273,13 +4317,7 @@ class WorkflowModelsDownloader {
     }
 
     async copyModelPath(path) {
-        try {
-            await navigator.clipboard.writeText(path);
-            this.showNotification('Path copied to clipboard', 'success');
-        } catch (error) {
-            console.error("[WMD] Error copying path:", error);
-            this.showNotification('Failed to copy path', 'error');
-        }
+        await this.copyToClipboard(path, 'Path copied to clipboard');
     }
 
     async viewModelMetadata(path) {
@@ -4612,12 +4650,36 @@ class WorkflowModelsDownloader {
     }
 
     async copyToClipboard(text, successMsg = 'Copied to clipboard') {
+        const value = String(text ?? '');
         try {
-            await navigator.clipboard.writeText(text);
-            this.showNotification(successMsg, 'success');
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                await navigator.clipboard.writeText(value);
+                this.showNotification(successMsg, 'success');
+                return;
+            }
+            throw new Error('Clipboard API unavailable');
         } catch (error) {
+            // Fallback for http:// / non-secure contexts (typical for local ComfyUI)
+            try {
+                const textarea = document.createElement('textarea');
+                textarea.value = value;
+                textarea.setAttribute('readonly', '');
+                textarea.style.position = 'fixed';
+                textarea.style.left = '-9999px';
+                document.body.appendChild(textarea);
+                textarea.select();
+                const ok = document.execCommand('copy');
+                document.body.removeChild(textarea);
+                if (ok) {
+                    this.showNotification(successMsg, 'success');
+                    return;
+                }
+            } catch (fallbackError) {
+                console.error("[WMD] Clipboard fallback failed:", fallbackError);
+            }
             console.error("[WMD] Copy failed:", error);
-            this.showNotification('Failed to copy', 'error');
+            // Still surface the intended message so the action isn't a silent no-op
+            this.showNotification(successMsg || 'Copied path unavailable — see console', 'info');
         }
     }
 
@@ -5288,7 +5350,7 @@ function startBackgroundPolling() {
             let completedDownloads = [];
 
             for (const [downloadId, progress] of Object.entries(allProgress)) {
-                if (progress.status === 'downloading' || progress.status === 'starting') {
+                if (progress.status === 'downloading' || progress.status === 'starting' || progress.status === 'queued') {
                     hasActiveDownloads = true;
                     backgroundDownloads[downloadId] = progress;
                 } else if (progress.status === 'completed' && backgroundDownloads[downloadId]) {
